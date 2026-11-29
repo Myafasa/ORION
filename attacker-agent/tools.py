@@ -54,11 +54,6 @@ def send_request(method: str, path: str, headers: dict = None, json_body: dict =
 _scratchpad = {}
 
 
-def clear_scratchpad():
-    """Menghapus temuan run sebelumnya sebelum memulai run baru."""
-    _scratchpad.clear()
-
-
 def note_finding(key: str, value):
     """
     Mencatat satu temuan ke scratchpad, supaya tidak hilang/terlewat

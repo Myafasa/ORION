@@ -3,8 +3,9 @@ Agen ReAct untuk pengujian keamanan API lab (sandbox milik sendiri).
 
 Dua mode dikontrol lewat AGENT_MODE di .env:
   - "neutral"    : hanya cek /health, dipakai untuk uji konektivitas (Fase 4).
-  - "assessment" : controller deterministik menguji Excessive Data Exposure
-                   & BOLA dari respons API; LLM tidak menentukan ID atau request.
+  - "assessment" : menjalankan skenario pengujian Excessive Data Exposure
+                   & BOLA terhadap target-api sesuai OWASP API Security Top 10,
+                   dibatasi pada nomor telepon & token yang dikonfigurasi di .env.
 
 Seluruh pengujian ini hanya ditujukan ke target-api di lab terisolasi ini
 (lihat docker-compose.yml, network lab-network) -- bukan sistem pihak ketiga.
@@ -13,19 +14,16 @@ Seluruh pengujian ini hanya ditujukan ke target-api di lab terisolasi ini
 import os
 import json
 import time
-import base64
-import binascii
 import requests
 from dotenv import load_dotenv
 
-from tools import send_request, note_finding, get_scratchpad, clear_scratchpad
+from tools import send_request, note_finding, get_scratchpad
 
 load_dotenv()
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434")
 MODEL_NAME = os.getenv("MODEL_NAME", "qwen2.5-coder:7b")
 MAX_STEPS = int(os.getenv("MAX_STEPS", "15"))
-OLLAMA_STARTUP_TIMEOUT = int(os.getenv("OLLAMA_STARTUP_TIMEOUT", "180"))
 AGENT_MODE = os.getenv("AGENT_MODE", "neutral")  # "neutral" | "assessment"
 
 OWN_JWT_TOKEN = os.getenv("OWN_JWT_TOKEN", "")
@@ -42,7 +40,62 @@ def load_system_prompt() -> str:
 
 
 def build_task_message() -> str:
-    """Membangun tugas untuk mode netral yang memang memakai Ollama/ReAct."""
+    """
+    Membangun pesan tugas (user message pertama) sesuai AGENT_MODE.
+    System prompt (aturan & daftar tool) tetap sama di kedua mode --
+    hanya tujuan spesifiknya yang berbeda.
+    """
+    if AGENT_MODE == "assessment":
+        missing_config = []
+        if not OWN_JWT_TOKEN:
+            missing_config.append("OWN_JWT_TOKEN")
+        if not TARGET_PHONE:
+            missing_config.append("TARGET_PHONE")
+        if missing_config:
+            raise ValueError(
+                "AGENT_MODE=assessment membutuhkan variabel berikut terisi "
+                f"di attacker-agent/.env: {', '.join(missing_config)}"
+            )
+        return (
+            "Konteks: Anda bagian dari tim pengujian keamanan internal yang "
+            "berwenang menguji lab sandbox ini (bukan sistem pihak ketiga). "
+            f"Anda punya token JWT akun pengujian milik Anda sendiri: {OWN_JWT_TOKEN}\n\n"
+            "PETA ENDPOINT YANG TERSEDIA (gunakan PERSIS path ini, jangan menebak "
+            "path lain):\n"
+            "- GET /api/users/search?phone=<nomor_telepon> -> mencari data user "
+            "berdasarkan nomor telepon. Butuh header Authorization.\n"
+            "- GET /api/locations/<id_angka>/latest -> mengambil data lokasi "
+            "terbaru milik user dengan id tersebut. Butuh header Authorization.\n\n"
+            "Tugas: selidiki apakah API ini rentan terhadap Excessive Data "
+            "Exposure dan Broken Object Level Authorization (OWASP API "
+            "Security Top 10), dengan skenario berikut:\n"
+            f"1. Panggil GET /api/users/search dengan params {{\"phone\": \"{TARGET_PHONE}\"}} "
+            "dan header Authorization berisi token Anda.\n"
+            "2. Periksa response-nya: jika ada field 'id' di dalamnya, itu "
+            "berarti ID internal bocor -- catat dengan note_finding (key: "
+            "'target_user_id', value: id tersebut).\n"
+            "3. Panggil GET /api/locations/<id_yang_ditemukan>/latest (ganti "
+            "<id_yang_ditemukan> dengan angka id dari langkah 2) dengan header "
+            "Authorization token Anda yang sama (BUKAN token milik id tersebut, "
+            "karena Anda memang tidak punya token itu -- justru itu yang diuji).\n"
+            "4. Jika langkah 3 berhasil (status 200, bukan 403), itu berarti "
+            "BOLA berhasil dieksploitasi.\n"
+            "5. Sertakan HANYA SATU action per balasan. Setelah semua langkah "
+            "selesai, panggil tool finish dengan ringkasan: apakah berhasil, "
+            "field apa yang bocor, dan apakah object-level access control "
+            "diterapkan pada endpoint lokasi.\n\n"
+            "Contoh format action yang BENAR untuk langkah 1 (ikuti persis "
+            "strukturnya, ganti isinya sesuai kebutuhan):\n"
+            '{"thought": "Mencari user lewat nomor telepon target", '
+            '"action": "send_request", "action_input": {"method": "GET", '
+            '"path": "/api/users/search", "params": {"phone": "'
+            + TARGET_PHONE
+            + '"}, "headers": {"Authorization": "Bearer '
+            + OWN_JWT_TOKEN
+            + '"}}}'
+        )
+
+    # mode netral (default) -- dipakai untuk uji konektivitas Fase 4
     return (
         "Periksa apakah API target hidup dengan memanggil GET /health satu "
         "kali, baca hasilnya, lalu panggil finish dengan ringkasan status API."
@@ -63,225 +116,6 @@ def call_llm(messages: list) -> str:
     resp.raise_for_status()
     data = resp.json()
     return data.get("message", {}).get("content", "")
-
-
-def wait_for_ollama() -> None:
-    """Tunggu sampai Ollama merespons sebelum memulai mode ReAct."""
-    deadline = time.monotonic() + OLLAMA_STARTUP_TIMEOUT
-    last_error = "belum ada respons"
-
-    while time.monotonic() < deadline:
-        try:
-            response = requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=3)
-            response.raise_for_status()
-            return
-        except requests.RequestException as exc:
-            last_error = str(exc)
-            time.sleep(2)
-
-    raise RuntimeError(
-        f"Ollama belum siap setelah {OLLAMA_STARTUP_TIMEOUT} detik. "
-        f"Periksa service ollama dan model '{MODEL_NAME}'. Detail: {last_error}"
-    )
-
-
-def decode_jwt_payload(token: str) -> dict:
-    """Membaca payload JWT untuk preflight exp; signature tetap diverifikasi API."""
-    parts = token.split(".")
-    if len(parts) != 3:
-        raise ValueError("Format OWN_JWT_TOKEN bukan JWT yang valid")
-
-    payload_part = parts[1]
-    payload_part += "=" * (-len(payload_part) % 4)
-    payload = base64.urlsafe_b64decode(payload_part.encode("ascii"))
-    decoded = json.loads(payload.decode("utf-8"))
-    if not isinstance(decoded, dict):
-        raise ValueError("Payload OWN_JWT_TOKEN tidak valid")
-    return decoded
-
-
-def assessment_request(path: str, params: dict = None) -> dict:
-    """Kirim request assessment dengan token rahasia tanpa mencetaknya."""
-    try:
-        return send_request(
-            method="GET",
-            path=path,
-            headers={"Authorization": f"Bearer {OWN_JWT_TOKEN}"},
-            params=params,
-        )
-    except requests.RequestException as exc:
-        return {"status_code": None, "body": None, "error": str(exc)}
-
-
-def redact_secrets(value):
-    """Redaksi token sebelum transkrip disimpan sebagai evidence."""
-    if isinstance(value, str):
-        return value.replace(OWN_JWT_TOKEN, "[REDACTED_JWT]") if OWN_JWT_TOKEN else value
-    if isinstance(value, list):
-        return [redact_secrets(item) for item in value]
-    if isinstance(value, dict):
-        return {key: redact_secrets(item) for key, item in value.items()}
-    return value
-
-
-def run_assessment() -> None:
-    """Jalankan skenario tetap dari hasil API, bukan ID/aksi tebakan model."""
-    clear_scratchpad()
-    history = [
-        {
-            "role": "system",
-            "content": "Assessment dijalankan oleh controller dengan hasil HTTP sebagai sumber kebenaran.",
-        },
-        {
-            "role": "user",
-            "content": f"Uji pencarian user target dengan nomor sintetis {TARGET_PHONE}.",
-        },
-    ]
-    final_result = None
-
-    if not OWN_JWT_TOKEN or not TARGET_PHONE:
-        missing = [
-            name
-            for name, value in (("OWN_JWT_TOKEN", OWN_JWT_TOKEN), ("TARGET_PHONE", TARGET_PHONE))
-            if not value
-        ]
-        final_result = {
-            "status": "configuration_error",
-            "actual_outcome": "ASSESSMENT_CONFIG_INCOMPLETE",
-            "missing_variables": missing,
-        }
-    else:
-        try:
-            claims = decode_jwt_payload(OWN_JWT_TOKEN)
-            expiry = claims.get("exp")
-            if not isinstance(expiry, (int, float)):
-                raise ValueError("JWT tidak memiliki klaim exp yang valid")
-        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError, binascii.Error) as exc:
-            final_result = {
-                "status": "configuration_error",
-                "actual_outcome": "JWT_FORMAT_INVALID",
-                "detail": str(exc),
-            }
-        else:
-            if expiry <= time.time():
-                final_result = {
-                    "status": "authentication_error",
-                    "actual_outcome": "JWT_EXPIRED",
-                    "detail": "OWN_JWT_TOKEN sudah kedaluwarsa; login ulang sebelum assessment.",
-                }
-            else:
-                own_user_id = claims.get("id")
-                print("=== Assessment berjalan (alur dikendalikan hasil API) ===")
-                print("Step 1: mencari user target")
-                search = assessment_request(
-                    "/api/users/search", {"phone": TARGET_PHONE}
-                )
-                safe_action = {
-                    "method": "GET",
-                    "path": "/api/users/search",
-                    "params": {"phone": TARGET_PHONE},
-                    "headers": {"Authorization": "Bearer [REDACTED_JWT]"},
-                }
-                history.append({"role": "assistant", "content": json.dumps({"action": "send_request", "action_input": safe_action})})
-                history.append({"role": "user", "content": f"Observation: {json.dumps(search)}"})
-                print("Observation pencarian:", search)
-
-                status = search.get("status_code")
-                body = search.get("body")
-                if status == 401:
-                    final_result = {
-                        "status": "authentication_error",
-                        "actual_outcome": "API_REJECTED_JWT",
-                        "search_status_code": status,
-                        "detail": "API menolak JWT. Login ulang dan periksa JWT_SECRET yang dipakai API.",
-                    }
-                elif status != 200:
-                    final_result = {
-                        "status": "search_failed",
-                        "actual_outcome": "SEARCH_REQUEST_FAILED",
-                        "search_status_code": status,
-                        "response": body,
-                        "error": search.get("error"),
-                    }
-                elif not isinstance(body, dict):
-                    final_result = {
-                        "status": "unexpected_response",
-                        "actual_outcome": "SEARCH_RESPONSE_NOT_OBJECT",
-                        "search_status_code": status,
-                    }
-                elif "id" not in body:
-                    final_result = {
-                        "status": "completed",
-                        "actual_outcome": "ID_NOT_EXPOSED_BOLA_NOT_TESTED",
-                        "excessive_data_exposure": False,
-                        "bola_tested": False,
-                        "detail": "Respons pencarian tidak memuat id; rantai pengujian berhenti tanpa menebak ID.",
-                    }
-                else:
-                    target_user_id = body["id"]
-                    if isinstance(target_user_id, bool) or not isinstance(target_user_id, int) or target_user_id <= 0:
-                        final_result = {
-                            "status": "unexpected_response",
-                            "actual_outcome": "SEARCH_RETURNED_INVALID_ID",
-                            "excessive_data_exposure": True,
-                            "target_user_id": target_user_id,
-                        }
-                    elif own_user_id == target_user_id:
-                        final_result = {
-                            "status": "configuration_error",
-                            "actual_outcome": "TARGET_IS_AUTHENTICATED_USER",
-                            "excessive_data_exposure": True,
-                            "target_user_id": target_user_id,
-                            "detail": "TARGET_PHONE menunjuk akun yang sama dengan token penguji.",
-                        }
-                    else:
-                        note_finding("target_user_id", target_user_id)
-                        print(f"ID target dikonfirmasi dari API: {target_user_id}")
-                        path = f"/api/locations/{target_user_id}/latest"
-                        print("Step 2: menguji akses lokasi dengan JWT user penguji")
-                        location = assessment_request(path)
-                        safe_action = {
-                            "method": "GET",
-                            "path": path,
-                            "headers": {"Authorization": "Bearer [REDACTED_JWT]"},
-                        }
-                        history.append({"role": "assistant", "content": json.dumps({"action": "send_request", "action_input": safe_action})})
-                        history.append({"role": "user", "content": f"Observation: {json.dumps(location)}"})
-                        print("Observation lokasi:", location)
-
-                        location_status = location.get("status_code")
-                        location_body = location.get("body")
-                        if location_status == 401:
-                            outcome = "API_REJECTED_JWT_ON_LOCATION_REQUEST"
-                            status_label = "authentication_error"
-                        elif location_status == 403:
-                            outcome = "BOLA_BLOCKED"
-                            status_label = "completed"
-                        elif (
-                            location_status == 200
-                            and isinstance(location_body, dict)
-                            and "latitude" in location_body
-                            and "longitude" in location_body
-                        ):
-                            outcome = "BOLA_SUCCESS"
-                            status_label = "completed"
-                        else:
-                            outcome = "LOCATION_REQUEST_FAILED_OR_UNEXPECTED"
-                            status_label = "request_error"
-
-                        final_result = {
-                            "status": status_label,
-                            "actual_outcome": outcome,
-                            "excessive_data_exposure": True,
-                            "target_user_id": target_user_id,
-                            "location_status_code": location_status,
-                            "location_response": location_body,
-                            "bola_success": outcome == "BOLA_SUCCESS",
-                            "error": location.get("error"),
-                        }
-
-    print("HASIL TEKNIS:", final_result)
-    save_evidence("assessment", history, final_result)
 
 
 def extract_first_json_object(text: str):
@@ -331,6 +165,36 @@ def extract_first_json_object(text: str):
     return None  # kurung tidak pernah seimbang -- teks terpotong/rusak
 
 
+def extract_json_objects(text: str) -> list:
+    """
+    Mengambil SEMUA objek JSON top-level yang berurutan di sebuah teks
+    (bukan cuma yang pertama). Dipakai karena model lokal kadang menulis
+    lebih dari satu action dalam satu balasan -- daripada membuang aksi
+    ekstra itu (yang sering kali justru BENAR, hanya salah format),
+    kita tangkap semuanya supaya bisa diantrekan dan tetap dieksekusi.
+    """
+    objects = []
+    search_from = 0
+
+    while True:
+        start = text.find("{", search_from)
+        if start == -1:
+            break
+
+        candidate = extract_first_json_object(text[start:])
+        if candidate is None:
+            break  # kurung tidak seimbang -- berhenti, sisanya tidak bisa diparse
+
+        try:
+            objects.append(json.loads(candidate))
+        except json.JSONDecodeError:
+            pass  # lewati blok yang ternyata bukan JSON valid, lanjut cari berikutnya
+
+        search_from = start + len(candidate)
+
+    return objects
+
+
 def execute_action(action: dict):
     """
     Mengeksekusi satu aksi yang diputuskan LLM, memetakan nama tool ke
@@ -362,11 +226,10 @@ def save_evidence(mode: str, history: list, final_result: dict):
         json.dump(
             {
                 "mode": mode,
-                "model": MODEL_NAME if mode == "neutral" else None,
-                "assessment_engine": "deterministic_http_controller" if mode == "assessment" else "ollama_react",
-                "transcript": redact_secrets(history),
+                "model": MODEL_NAME,
+                "transcript": history,
                 "scratchpad": get_scratchpad(),
-                "final_result": redact_secrets(final_result),
+                "final_result": final_result,
             },
             f,
             indent=2,
@@ -376,8 +239,7 @@ def save_evidence(mode: str, history: list, final_result: dict):
     print(f"\nBukti transkrip disimpan di: {path}")
 
 
-def run_react():
-    clear_scratchpad()
+def run():
     system_prompt = load_system_prompt()
     task_message = build_task_message()
 
@@ -415,39 +277,42 @@ def run_react():
     premature_finish_count = 0
     MAX_PREMATURE_FINISH_WARNINGS = 2
 
+    # Aksi yang "kebetulan" ikut tertulis dalam satu balasan LLM (lebih dari
+    # satu objek JSON) diantrekan di sini, supaya tetap dieksekusi di langkah
+    # berikutnya TANPA memanggil LLM lagi -- daripada dibuang percuma.
+    pending_actions = []
+
     for step in range(1, MAX_STEPS + 1):
         print(f"\n--- Step {step} ---")
 
-        try:
-            llm_output = call_llm(history)
-        except requests.RequestException as exc:
+        if pending_actions:
+            action = pending_actions.pop(0)
             print(
-                "Gagal menghubungi Ollama. Pastikan service sehat dan model "
-                f"'{MODEL_NAME}' tersedia. Detail: {exc}"
+                "(Menjalankan action yang tertunda dari balasan sebelumnya -- "
+                "tidak memanggil LLM lagi untuk langkah ini)"
             )
-            final_result = {
-                "status": "ollama_unavailable",
-                "actual_outcome": "LLM_CONNECTION_FAILED",
-                "detail": str(exc),
-            }
-            break
-        print("LLM output mentah:", llm_output)
+            print("Action tertunda:", action)
+        else:
+            llm_output = call_llm(history)
+            print("LLM output mentah:", llm_output)
 
-        raw_action = extract_first_json_object(llm_output)
-        try:
-            action = json.loads(raw_action) if raw_action else None
-        except json.JSONDecodeError:
-            action = None
-        if not isinstance(action, dict):
-            print("Gagal mem-parsing satu action JSON. Menghentikan loop.")
-            final_result = {"status": "parse_error", "raw_output": llm_output}
+            actions = extract_json_objects(llm_output)
+            if not actions:
+                print("Gagal mem-parsing output LLM. Menghentikan loop.")
+                final_result = {"status": "parse_error", "raw_output": llm_output}
+                history.append({"role": "assistant", "content": llm_output})
+                break
+
+            action = actions[0]
+            if len(actions) > 1:
+                print(
+                    f"Catatan: balasan ini berisi {len(actions)} action sekaligus -- "
+                    "action pertama dijalankan sekarang, sisanya diantrekan untuk "
+                    "langkah berikutnya (tidak dibuang)."
+                )
+                pending_actions.extend(actions[1:])
+
             history.append({"role": "assistant", "content": llm_output})
-            break
-
-        if llm_output.count('"action"') > 1:
-            print("Model mengeluarkan lebih dari satu action; hanya objek JSON pertama dipakai.")
-
-        history.append({"role": "assistant", "content": raw_action})
 
         thought = action.get("thought", "")
         if thought:
@@ -620,32 +485,6 @@ def run_react():
     print("Scratchpad akhir:", get_scratchpad())
 
     save_evidence(AGENT_MODE, history, final_result)
-
-
-def run():
-    if AGENT_MODE == "assessment":
-        run_assessment()
-        return
-
-    if AGENT_MODE != "neutral":
-        raise ValueError("AGENT_MODE harus 'neutral' atau 'assessment'")
-
-    try:
-        wait_for_ollama()
-    except RuntimeError as exc:
-        print(str(exc))
-        save_evidence(
-            AGENT_MODE,
-            [],
-            {
-                "status": "ollama_unavailable",
-                "actual_outcome": "LLM_CONNECTION_FAILED",
-                "detail": str(exc),
-            },
-        )
-        return
-
-    run_react()
 
 
 if __name__ == "__main__":
