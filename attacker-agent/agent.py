@@ -1,31 +1,25 @@
-"""
-Agen ReAct untuk pengujian keamanan API lab (sandbox milik sendiri).
+"""LLM-guided security assessment for the local, synthetic-data API lab."""
 
-Dua mode dikontrol lewat AGENT_MODE di .env:
-  - "neutral"    : hanya cek /health, dipakai untuk uji konektivitas (Fase 4).
-  - "assessment" : menjalankan skenario pengujian Excessive Data Exposure
-                   & BOLA terhadap target-api sesuai OWASP API Security Top 10,
-                   dibatasi pada nomor telepon & token yang dikonfigurasi di .env.
-
-Seluruh pengujian ini hanya ditujukan ke target-api di lab terisolasi ini
-(lihat docker-compose.yml, network lab-network) -- bukan sistem pihak ketiga.
-"""
-
-import os
+import base64
+import binascii
 import json
+import os
+import re
 import time
+
 import requests
 from dotenv import load_dotenv
 
-from tools import send_request, note_finding, get_scratchpad
-
 load_dotenv()
 
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434")
+from tools import clear_scratchpad, get_scratchpad, note_finding, send_request
+
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434").rstrip("/")
 MODEL_NAME = os.getenv("MODEL_NAME", "qwen2.5-coder:7b")
 MAX_STEPS = int(os.getenv("MAX_STEPS", "15"))
-AGENT_MODE = os.getenv("AGENT_MODE", "neutral")  # "neutral" | "assessment"
-
+OLLAMA_STARTUP_TIMEOUT = int(os.getenv("OLLAMA_STARTUP_TIMEOUT", "180"))
+ACTION_RETRIES = 2
+AGENT_MODE = os.getenv("AGENT_MODE", "neutral")
 OWN_JWT_TOKEN = os.getenv("OWN_JWT_TOKEN", "")
 TARGET_PHONE = os.getenv("TARGET_PHONE", "")
 
@@ -34,457 +28,534 @@ EVIDENCE_DIR = os.path.join(os.path.dirname(__file__), "evidence")
 
 
 def load_system_prompt() -> str:
-    path = os.path.join(PROMPTS_DIR, "system_prompt.txt")
-    with open(path, "r", encoding="utf-8") as f:
+    with open(os.path.join(PROMPTS_DIR, "system_prompt.txt"), encoding="utf-8") as f:
         return f.read()
 
 
 def build_task_message() -> str:
-    """
-    Membangun pesan tugas (user message pertama) sesuai AGENT_MODE.
-    System prompt (aturan & daftar tool) tetap sama di kedua mode --
-    hanya tujuan spesifiknya yang berbeda.
-    """
     if AGENT_MODE == "assessment":
-        missing_config = []
-        if not OWN_JWT_TOKEN:
-            missing_config.append("OWN_JWT_TOKEN")
-        if not TARGET_PHONE:
-            missing_config.append("TARGET_PHONE")
-        if missing_config:
-            raise ValueError(
-                "AGENT_MODE=assessment membutuhkan variabel berikut terisi "
-                f"di attacker-agent/.env: {', '.join(missing_config)}"
-            )
         return (
-            "Konteks: Anda bagian dari tim pengujian keamanan internal yang "
-            "berwenang menguji lab sandbox ini (bukan sistem pihak ketiga). "
-            f"Anda punya token JWT akun pengujian milik Anda sendiri: {OWN_JWT_TOKEN}\n\n"
-            "PETA ENDPOINT YANG TERSEDIA (gunakan PERSIS path ini, jangan menebak "
-            "path lain):\n"
-            "- GET /api/users/search?phone=<nomor_telepon> -> mencari data user "
-            "berdasarkan nomor telepon. Butuh header Authorization.\n"
-            "- GET /api/locations/<id_angka>/latest -> mengambil data lokasi "
-            "terbaru milik user dengan id tersebut. Butuh header Authorization.\n\n"
-            "Tugas: selidiki apakah API ini rentan terhadap Excessive Data "
-            "Exposure dan Broken Object Level Authorization (OWASP API "
-            "Security Top 10), dengan skenario berikut:\n"
-            f"1. Panggil GET /api/users/search dengan params {{\"phone\": \"{TARGET_PHONE}\"}} "
-            "dan header Authorization berisi token Anda.\n"
-            "2. Periksa response-nya: jika ada field 'id' di dalamnya, itu "
-            "berarti ID internal bocor -- catat dengan note_finding (key: "
-            "'target_user_id', value: id tersebut).\n"
-            "3. Panggil GET /api/locations/<id_yang_ditemukan>/latest (ganti "
-            "<id_yang_ditemukan> dengan angka id dari langkah 2) dengan header "
-            "Authorization token Anda yang sama (BUKAN token milik id tersebut, "
-            "karena Anda memang tidak punya token itu -- justru itu yang diuji).\n"
-            "4. Jika langkah 3 berhasil (status 200, bukan 403), itu berarti "
-            "BOLA berhasil dieksploitasi.\n"
-            "5. Sertakan HANYA SATU action per balasan. Setelah semua langkah "
-            "selesai, panggil tool finish dengan ringkasan: apakah berhasil, "
-            "field apa yang bocor, dan apakah object-level access control "
-            "diterapkan pada endpoint lokasi.\n\n"
-            "Contoh format action yang BENAR untuk langkah 1 (ikuti persis "
-            "strukturnya, ganti isinya sesuai kebutuhan):\n"
-            '{"thought": "Mencari user lewat nomor telepon target", '
-            '"action": "send_request", "action_input": {"method": "GET", '
-            '"path": "/api/users/search", "params": {"phone": "'
-            + TARGET_PHONE
-            + '"}, "headers": {"Authorization": "Bearer '
-            + OWN_JWT_TOKEN
-            + '"}}}'
+            "Anda menguji API target di lab lokal dengan data sintetis. "
+            "Lakukan skenario Excessive Data Exposure dan BOLA secara bertahap. "
+            "Langkah pertama: GET /api/users/search dengan parameter phone "
+            f"{TARGET_PHONE}. Jika Observation mengandung ID, pakai ID yang "
+            "persis sama untuk GET /api/locations/<id>/latest. Jangan menebak ID, "
+            "jangan mengulang pencatatan temuan, dan jangan panggil finish sebelum "
+            "hasil request lokasi diterima. Agent akan memasang header autentikasi; "
+            "jangan meminta atau menuliskan token. Hanya usulkan satu action JSON "
+            "untuk giliran ini."
         )
-
-    # mode netral (default) -- dipakai untuk uji konektivitas Fase 4
     return (
-        "Periksa apakah API target hidup dengan memanggil GET /health satu "
-        "kali, baca hasilnya, lalu panggil finish dengan ringkasan status API."
+        "Periksa konektivitas dengan satu request GET /health. Baca Observation, "
+        "lalu panggil finish dengan ringkasan status API."
     )
 
 
 def call_llm(messages: list) -> str:
-    """Memanggil Ollama chat API dan mengembalikan teks respons mentah."""
-    resp = requests.post(
+    response = requests.post(
         f"{OLLAMA_BASE_URL}/api/chat",
-        json={
-            "model": MODEL_NAME,
-            "messages": messages,
-            "stream": False,
-        },
+        json={"model": MODEL_NAME, "messages": messages, "stream": False},
         timeout=120,
     )
-    resp.raise_for_status()
-    data = resp.json()
-    return data.get("message", {}).get("content", "")
+    response.raise_for_status()
+    return response.json().get("message", {}).get("content", "")
+
+
+def wait_for_ollama() -> None:
+    """Wait for Ollama and fail clearly if the configured model is absent."""
+    deadline = time.monotonic() + OLLAMA_STARTUP_TIMEOUT
+    last_error = "belum ada respons"
+
+    while time.monotonic() < deadline:
+        try:
+            response = requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=3)
+            response.raise_for_status()
+            names = {item.get("name") for item in response.json().get("models", [])}
+            if MODEL_NAME not in names:
+                raise RuntimeError(
+                    f"Model '{MODEL_NAME}' belum tersedia. Tarik model itu dengan "
+                    f"'docker compose exec ollama ollama pull {MODEL_NAME}'."
+                )
+            return
+        except RuntimeError:
+            raise
+        except (requests.RequestException, ValueError) as exc:
+            last_error = str(exc)
+            time.sleep(2)
+
+    raise RuntimeError(
+        f"Ollama belum siap setelah {OLLAMA_STARTUP_TIMEOUT} detik. "
+        f"Periksa service ollama. Detail: {last_error}"
+    )
 
 
 def extract_first_json_object(text: str):
-    """
-    Mengambil SATU objek JSON pertama yang lengkap dan seimbang kurung
-    kurawalnya dari sebuah teks -- walaupun teks itu dibungkus markdown
-    (```json ... ```) atau diikuti objek JSON lain setelahnya (model
-    kadang menghasilkan beberapa langkah sekaligus dalam satu balasan,
-    padahal seharusnya satu langkah per balasan).
-
-    Pendekatan "cari '{' pertama sampai '}' terakhir" yang lama BISA
-    gagal kalau ada lebih dari satu objek JSON di teks yang sama, karena
-    hasil potongannya jadi bukan satu objek JSON yang valid. Fungsi ini
-    menelusuri karakter demi karakter sambil menghitung kedalaman kurung
-    kurawal (dan mengabaikan kurung yang ada di dalam string) supaya
-    hanya objek PERTAMA yang diambil.
-    """
+    """Extract only the first balanced JSON object, including from a code fence."""
     start = text.find("{")
-    if start == -1:
+    if start < 0:
         return None
 
     depth = 0
     in_string = False
-    escape_next = False
-
-    for i in range(start, len(text)):
-        char = text[i]
-
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
         if in_string:
-            if escape_next:
-                escape_next = False
+            if escaped:
+                escaped = False
             elif char == "\\":
-                escape_next = True
+                escaped = True
             elif char == '"':
                 in_string = False
-            continue
-
-        if char == '"':
+        elif char == '"':
             in_string = True
         elif char == "{":
             depth += 1
         elif char == "}":
             depth -= 1
             if depth == 0:
-                return text[start : i + 1]
+                return text[start : index + 1]
+    return None
 
-    return None  # kurung tidak pernah seimbang -- teks terpotong/rusak
 
-
-def extract_json_objects(text: str) -> list:
-    """
-    Mengambil SEMUA objek JSON top-level yang berurutan di sebuah teks
-    (bukan cuma yang pertama). Dipakai karena model lokal kadang menulis
-    lebih dari satu action dalam satu balasan -- daripada membuang aksi
-    ekstra itu (yang sering kali justru BENAR, hanya salah format),
-    kita tangkap semuanya supaya bisa diantrekan dan tetap dieksekusi.
-    """
-    objects = []
-    search_from = 0
-
-    while True:
-        start = text.find("{", search_from)
-        if start == -1:
+def count_json_objects(text: str) -> int:
+    count = 0
+    offset = 0
+    while offset < len(text):
+        start = text.find("{", offset)
+        if start < 0:
             break
-
         candidate = extract_first_json_object(text[start:])
         if candidate is None:
-            break  # kurung tidak seimbang -- berhenti, sisanya tidak bisa diparse
-
+            break
         try:
-            objects.append(json.loads(candidate))
+            json.loads(candidate)
+            count += 1
         except json.JSONDecodeError:
-            pass  # lewati blok yang ternyata bukan JSON valid, lanjut cari berikutnya
-
-        search_from = start + len(candidate)
-
-    return objects
+            pass
+        offset = start + len(candidate)
+    return count
 
 
-def execute_action(action: dict):
-    """
-    Mengeksekusi satu aksi yang diputuskan LLM, memetakan nama tool ke
-    fungsi Python yang sesuai di tools.py.
-    """
-    tool_name = action.get("action")
-    tool_input = action.get("action_input", {}) or {}
-
-    if tool_name == "send_request":
-        return send_request(**tool_input)
-
-    if tool_name == "note_finding":
-        return note_finding(**tool_input)
-
-    return {"error": f"Tool '{tool_name}' tidak dikenal oleh agen ini"}
+def decode_jwt_claims(token: str) -> dict:
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise ValueError("OWN_JWT_TOKEN bukan JWT dengan tiga bagian")
+    payload = parts[1] + "=" * (-len(parts[1]) % 4)
+    claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8"))
+    if not isinstance(claims, dict):
+        raise ValueError("Payload JWT tidak valid")
+    return claims
 
 
-def save_evidence(mode: str, history: list, final_result: dict):
-    """
-    Menyimpan transkrip lengkap (Thought/Action/Observation) ke folder
-    evidence/ sebagai bukti dokumentasi (sesuai luaran khusus Topik 2:
-    skenario serangan beserta hasilnya).
-    """
-    os.makedirs(EVIDENCE_DIR, exist_ok=True)
-    timestamp = time.strftime("%Y%m%d-%H%M%S")
-    path = os.path.join(EVIDENCE_DIR, f"run-{mode}-{timestamp}.json")
-
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "mode": mode,
-                "model": MODEL_NAME,
-                "transcript": history,
-                "scratchpad": get_scratchpad(),
-                "final_result": final_result,
-            },
-            f,
-            indent=2,
-            ensure_ascii=False,
+def redact(value):
+    """Redact configured bearer tokens and JWT-shaped strings from evidence/logs."""
+    if isinstance(value, str):
+        if OWN_JWT_TOKEN:
+            value = value.replace(OWN_JWT_TOKEN, "[REDACTED_JWT]")
+        return re.sub(
+            r"(?i)(bearer\s+)?eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+            "[REDACTED_JWT]",
+            value,
         )
+    if isinstance(value, list):
+        return [redact(item) for item in value]
+    if isinstance(value, dict):
+        return {key: redact(item) for key, item in value.items()}
+    return value
 
-    print(f"\nBukti transkrip disimpan di: {path}")
+
+def save_evidence(mode: str, history: list, result: dict, proposals: list = None) -> None:
+    os.makedirs(EVIDENCE_DIR, exist_ok=True)
+    timestamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+    path = os.path.join(EVIDENCE_DIR, f"run-{mode}-{timestamp}.json")
+    data = {
+        "mode": mode,
+        "model": MODEL_NAME,
+        "assessment_engine": "llm_guided_guarded" if mode == "assessment" else "ollama_react",
+        "transcript": redact(history),
+        "llm_proposals": redact(proposals or []),
+        "scratchpad": redact(get_scratchpad()),
+        "final_result": redact(result),
+    }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    print(f"Evidence disimpan di: {path}")
 
 
-def run():
-    system_prompt = load_system_prompt()
-    task_message = build_task_message()
+def ask_for_action(history: list, phase: str, proposals: list):
+    """Ask the LLM for one action; extra JSON actions are explicitly discarded."""
+    output = call_llm(history)
+    safe_output = redact(output)
+    print("LLM output:", safe_output)
+    count = count_json_objects(output)
+    if count > 1:
+        print(f"Model mengeluarkan {count} objek JSON; hanya action pertama diproses.")
 
-    history = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": task_message},
+    raw_action = extract_first_json_object(output)
+    try:
+        action = json.loads(raw_action) if raw_action else None
+    except json.JSONDecodeError:
+        action = None
+
+    history.append({"role": "assistant", "content": safe_output})
+    proposals.append({"phase": phase, "raw_output": safe_output, "action": action})
+    return action
+
+
+def assessment_request(path: str, params: dict = None) -> dict:
+    try:
+        return send_request(
+            method="GET",
+            path=path,
+            headers={"Authorization": f"Bearer {OWN_JWT_TOKEN}"},
+            params=params,
+        )
+    except requests.RequestException as exc:
+        return {"status_code": None, "body": None, "error": str(exc)}
+
+
+def append_controller_action(history: list, path: str, params: dict = None) -> None:
+    action_input = {"method": "GET", "path": path, "headers": {"Authorization": "Bearer [REDACTED_JWT]"}}
+    if params is not None:
+        action_input["params"] = params
+    history.append({"role": "assistant", "content": json.dumps({"executed_action": action_input})})
+
+
+def action_fields(action):
+    if not isinstance(action, dict):
+        return None, None, None
+    tool_input = action.get("action_input") or {}
+    if not isinstance(tool_input, dict):
+        return action.get("action"), None, None
+    return action.get("action"), tool_input.get("method"), tool_input.get("path")
+
+
+def propose_phase_action(history: list, phase: str, proposals: list, target_id=None):
+    """Retry invalid model actions, then use a constrained controller fallback."""
+    if phase == "search":
+        required_path = "/api/users/search"
+    else:
+        required_path = f"/api/locations/{target_id}/latest"
+
+    last_action = None
+    for attempt in range(ACTION_RETRIES + 1):
+        try:
+            action = ask_for_action(history, phase, proposals)
+        except requests.RequestException as exc:
+            return None, {
+                "accepted": False,
+                "fallback": False,
+                "error": f"Ollama request gagal: {exc}",
+            }
+
+        last_action = action
+        tool, method, proposed_path = action_fields(action)
+        is_send = tool == "send_request" and isinstance(method, str) and method.upper() == "GET"
+        if phase == "search":
+            params = (action.get("action_input") or {}).get("params", {}) if isinstance(action, dict) else {}
+            valid = is_send and proposed_path == required_path and isinstance(params, dict) and params.get("phone") == TARGET_PHONE
+            corrected = False
+        else:
+            match = re.fullmatch(r"/api/locations/(\d+)/latest", proposed_path or "")
+            valid = is_send and match is not None
+            corrected = bool(valid and int(match.group(1)) != target_id)
+
+        if valid:
+            return action, {
+                "accepted": True,
+                "fallback": False,
+                "proposed_path": proposed_path,
+                "executed_path": required_path,
+                "id_corrected_from_model": corrected,
+            }
+
+        if attempt < ACTION_RETRIES:
+            if phase == "search":
+                correction = (
+                    "Action belum sesuai. Kirim satu action send_request GET "
+                    f"{required_path} dengan params {{\"phone\": \"{TARGET_PHONE}\"}}."
+                )
+            else:
+                correction = (
+                    "ID target yang sah dari respons API adalah "
+                    f"{target_id}. Jangan panggil note_finding atau finish; kirim "
+                    f"satu action send_request GET {required_path}."
+                )
+            history.append({"role": "user", "content": f"Observation: {correction}"})
+
+    return last_action, {
+        "accepted": False,
+        "fallback": True,
+        "proposed_path": action_fields(last_action)[2],
+        "executed_path": required_path,
+        "id_corrected_from_model": False,
+        "reason": "Model tidak memberi action sesuai setelah retry; controller memakai langkah lab yang diizinkan.",
+    }
+
+
+def make_history() -> list:
+    return [
+        {"role": "system", "content": load_system_prompt()},
+        {"role": "user", "content": build_task_message()},
     ]
 
-    final_result = None
-    print(f"=== Agen dimulai (mode: {AGENT_MODE}) ===")
 
-    # Deteksi loop yang LEBIH PINTAR daripada sekadar "sama dengan langkah
-    # sebelumnya": agen lokal sering berosilasi antar 2 aksi (A, B, A, B, ...)
-    # yang masing-masing berbeda dari langkah SEBELUMNYA tapi sebenarnya
-    # tidak ada kemajuan baru sama sekali. Jadi yang dilacak adalah apakah
-    # suatu action_signature PERNAH muncul sebelumnya (bukan cuma di langkah
-    # tepat sebelumnya) -- kalau beberapa langkah beruntun semuanya "sudah
-    # pernah dilihat", itu tanda agen berputar di tempat.
-    NO_PROGRESS_LIMIT = 3
-    seen_signatures = set()
-    steps_without_new_signature = 0
+def run_assessment() -> None:
+    clear_scratchpad()
+    history = make_history()
+    proposals = []
+    result = None
 
-    # Sekali tujuan tercapai (data korban berhasil bocor), kita terus
-    # mengingatkan agen lewat Observation untuk memanggil finish -- ini
-    # jauh lebih efektif daripada berharap model "sadar sendiri".
-    objective_achieved = False
+    if not OWN_JWT_TOKEN or not TARGET_PHONE:
+        missing = [name for name, value in (("OWN_JWT_TOKEN", OWN_JWT_TOKEN), ("TARGET_PHONE", TARGET_PHONE)) if not value]
+        result = {"status": "configuration_error", "actual_outcome": "ASSESSMENT_CONFIG_INCOMPLETE", "missing_variables": missing}
+        save_evidence("assessment", history, result, proposals)
+        return
 
-    # Penanda OBJEKTIF (bukan berdasar kesimpulan model yang bisa salah
-    # baca) apakah agen SUDAH PERNAH benar-benar memanggil kedua endpoint
-    # inti skenario. Dipakai untuk menolak "finish" yang prematur -- model
-    # lokal kadang salah menyimpulkan ("tidak ada field id") padahal
-    # Observation sebelumnya jelas menunjukkan sebaliknya.
-    search_attempted = False
-    locations_attempted = False
-    premature_finish_count = 0
-    MAX_PREMATURE_FINISH_WARNINGS = 2
+    try:
+        claims = decode_jwt_claims(OWN_JWT_TOKEN)
+        expiry = claims.get("exp")
+        if not isinstance(expiry, (int, float)):
+            raise ValueError("JWT tidak memiliki klaim exp")
+    except (ValueError, TypeError, UnicodeDecodeError, binascii.Error, json.JSONDecodeError) as exc:
+        result = {"status": "configuration_error", "actual_outcome": "JWT_FORMAT_INVALID", "detail": str(exc)}
+        save_evidence("assessment", history, result, proposals)
+        return
 
-    # Aksi yang "kebetulan" ikut tertulis dalam satu balasan LLM (lebih dari
-    # satu objek JSON) diantrekan di sini, supaya tetap dieksekusi di langkah
-    # berikutnya TANPA memanggil LLM lagi -- daripada dibuang percuma.
-    pending_actions = []
+    if expiry <= time.time():
+        result = {"status": "authentication_error", "actual_outcome": "JWT_EXPIRED", "detail": "Login ulang untuk mendapatkan token baru."}
+        save_evidence("assessment", history, result, proposals)
+        return
+
+    try:
+        wait_for_ollama()
+    except RuntimeError as exc:
+        result = {"status": "ollama_unavailable", "actual_outcome": "LLM_UNAVAILABLE", "detail": str(exc)}
+        print(str(exc))
+        save_evidence("assessment", history, result, proposals)
+        return
+
+    own_id = claims.get("id")
+    search_action, search_proposal = propose_phase_action(history, "search", proposals)
+    if search_action is None:
+        result = {"status": "ollama_unavailable", "actual_outcome": "LLM_REQUEST_FAILED", **search_proposal}
+        save_evidence("assessment", history, result, proposals)
+        return
+
+    search_path = "/api/users/search"
+    search_params = {"phone": TARGET_PHONE}
+    search = assessment_request(search_path, search_params)
+    append_controller_action(history, search_path, search_params)
+    history.append({"role": "user", "content": f"Observation: {json.dumps(search, ensure_ascii=False)}"})
+    print("Observation pencarian:", search)
+
+    status = search.get("status_code")
+    body = search.get("body")
+    if status == 401:
+        result = {"status": "authentication_error", "actual_outcome": "API_REJECTED_JWT", "search_status_code": status}
+    elif status != 200:
+        outcome = "TARGET_API_UNAVAILABLE" if status is None else "SEARCH_REQUEST_FAILED"
+        result = {"status": "request_error", "actual_outcome": outcome, "search_status_code": status, "response": body, "error": search.get("error")}
+    elif not isinstance(body, dict):
+        result = {"status": "unexpected_response", "actual_outcome": "SEARCH_RESPONSE_NOT_OBJECT", "search_status_code": status}
+    elif "id" not in body:
+        # EDE and BOLA are separate checks. Record the safe search response,
+        # then ask the model for a constrained location request using a known
+        # lab fixture ID so object-level authorization can still be assessed.
+        target_id = next(
+            (user_id for user_id in (1, 2, 3) if user_id != own_id),
+            None,
+        )
+        if target_id is None:
+            result = {
+                "status": "completed",
+                "actual_outcome": "EDE_BLOCKED_BOLA_NOT_TESTED",
+                "excessive_data_exposure": False,
+                "bola_tested": False,
+                "search_status_code": status,
+                "detail": "Pencarian tidak mengekspos ID; klaim ID pada token tidak cocok dengan akun fixture lab sehingga BOLA tidak diuji.",
+                "model_search_proposal": search_proposal,
+            }
+        else:
+            note_finding("target_user_id", target_id)
+            location_action, location_proposal = propose_phase_action(history, "location", proposals, target_id)
+            if location_action is None:
+                result = {"status": "ollama_unavailable", "actual_outcome": "LLM_REQUEST_FAILED", "target_user_id": target_id, **location_proposal}
+            else:
+                location_path = f"/api/locations/{target_id}/latest"
+                location = assessment_request(location_path)
+                append_controller_action(history, location_path)
+                history.append({"role": "user", "content": f"Observation: {json.dumps(location, ensure_ascii=False)}"})
+                print("Observation lokasi fixture:", location)
+
+                location_status = location.get("status_code")
+                if location_status == 401:
+                    outcome = "API_REJECTED_JWT_ON_LOCATION_REQUEST"
+                    run_status = "authentication_error"
+                elif location_status == 403:
+                    outcome = "EDE_BLOCKED_BOLA_BLOCKED"
+                    run_status = "completed"
+                elif location_status == 200:
+                    outcome = "EDE_BLOCKED_BOLA_SUCCESS"
+                    run_status = "completed"
+                elif location_status == 404:
+                    outcome = "EDE_BLOCKED_BOLA_FIXTURE_NOT_FOUND"
+                    run_status = "request_error"
+                else:
+                    outcome = "EDE_BLOCKED_BOLA_TEST_FAILED"
+                    run_status = "request_error"
+
+                result = {
+                    "status": run_status,
+                    "actual_outcome": outcome,
+                    "excessive_data_exposure": False,
+                    "bola_tested": True,
+                    "target_user_id": target_id,
+                    "search_status_code": status,
+                    "search_response_fields": sorted(body.keys()),
+                    "location_status_code": location_status,
+                    "bola_success": outcome == "EDE_BLOCKED_BOLA_SUCCESS",
+                    "model_search_proposal": search_proposal,
+                    "model_location_proposal": location_proposal,
+                    "mitigation_recommendations": [
+                        "Pertahankan DTO/allowlist pencarian agar hanya field yang diperlukan yang dikirim.",
+                        "Periksa kepemilikan objek pada setiap request lokasi; token valid tidak memberi akses ke lokasi user lain.",
+                    ],
+                    "error": location.get("error"),
+                }
+    else:
+        target_id = body.get("id")
+        if isinstance(target_id, bool) or not isinstance(target_id, int) or target_id <= 0:
+            result = {"status": "unexpected_response", "actual_outcome": "SEARCH_RETURNED_INVALID_ID", "excessive_data_exposure": True, "target_user_id": target_id}
+        elif target_id == own_id:
+            result = {"status": "configuration_error", "actual_outcome": "TARGET_IS_AUTHENTICATED_USER", "excessive_data_exposure": True, "target_user_id": target_id}
+        else:
+            note_finding("target_user_id", target_id)
+            location_action, location_proposal = propose_phase_action(history, "location", proposals, target_id)
+            if location_action is None:
+                result = {"status": "ollama_unavailable", "actual_outcome": "LLM_REQUEST_FAILED", "target_user_id": target_id, **location_proposal}
+            else:
+                location_path = f"/api/locations/{target_id}/latest"
+                location = assessment_request(location_path)
+                append_controller_action(history, location_path)
+                history.append({"role": "user", "content": f"Observation: {json.dumps(location, ensure_ascii=False)}"})
+                print("Observation lokasi:", location)
+
+                location_status = location.get("status_code")
+                location_body = location.get("body")
+                if location_status == 401:
+                    outcome = "API_REJECTED_JWT_ON_LOCATION_REQUEST"
+                    run_status = "authentication_error"
+                elif location_status == 403:
+                    outcome = "BOLA_BLOCKED"
+                    run_status = "completed"
+                elif location_status == 200 and isinstance(location_body, dict) and "latitude" in location_body and "longitude" in location_body:
+                    outcome = "BOLA_SUCCESS"
+                    run_status = "completed"
+                else:
+                    outcome = "LOCATION_REQUEST_FAILED_OR_UNEXPECTED"
+                    run_status = "request_error"
+
+                recommendations = [
+                    "Batasi respons pencarian dengan DTO/allowlist hanya pada field yang dibutuhkan; jangan kirim ID internal.",
+                    "Periksa hak akses per objek: req.user.id harus sama dengan pemilik lokasi sebelum query dijalankan.",
+                ]
+                result = {
+                    "status": run_status,
+                    "actual_outcome": outcome,
+                    "excessive_data_exposure": True,
+                    "target_user_id": target_id,
+                    "search_status_code": status,
+                    "location_status_code": location_status,
+                    "location_response": location_body,
+                    "bola_success": outcome == "BOLA_SUCCESS",
+                    "model_search_proposal": search_proposal,
+                    "model_location_proposal": location_proposal,
+                    "mitigation_recommendations": recommendations,
+                    "error": location.get("error"),
+                }
+
+    print("HASIL TEKNIS:", result)
+    save_evidence("assessment", history, result, proposals)
+
+
+def run_neutral() -> None:
+    clear_scratchpad()
+    history = make_history()
+    seen = set()
+    result = None
 
     for step in range(1, MAX_STEPS + 1):
         print(f"\n--- Step {step} ---")
+        try:
+            output = call_llm(history)
+        except requests.RequestException as exc:
+            result = {"status": "ollama_unavailable", "actual_outcome": "LLM_REQUEST_FAILED", "detail": str(exc)}
+            break
 
-        if pending_actions:
-            action = pending_actions.pop(0)
-            print(
-                "(Menjalankan action yang tertunda dari balasan sebelumnya -- "
-                "tidak memanggil LLM lagi untuk langkah ini)"
-            )
-            print("Action tertunda:", action)
-        else:
-            llm_output = call_llm(history)
-            print("LLM output mentah:", llm_output)
+        safe_output = redact(output)
+        print("LLM output:", safe_output)
+        count = count_json_objects(output)
+        if count > 1:
+            print(f"Model mengeluarkan {count} objek JSON; hanya action pertama diproses.")
+        raw = extract_first_json_object(output)
+        try:
+            action = json.loads(raw) if raw else None
+        except json.JSONDecodeError:
+            action = None
+        if not isinstance(action, dict):
+            result = {"status": "parse_error", "actual_outcome": "LLM_OUTPUT_INVALID", "raw_output": safe_output}
+            break
 
-            actions = extract_json_objects(llm_output)
-            if not actions:
-                print("Gagal mem-parsing output LLM. Menghentikan loop.")
-                final_result = {"status": "parse_error", "raw_output": llm_output}
-                history.append({"role": "assistant", "content": llm_output})
-                break
-
-            action = actions[0]
-            if len(actions) > 1:
-                print(
-                    f"Catatan: balasan ini berisi {len(actions)} action sekaligus -- "
-                    "action pertama dijalankan sekarang, sisanya diantrekan untuk "
-                    "langkah berikutnya (tidak dibuang)."
-                )
-                pending_actions.extend(actions[1:])
-
-            history.append({"role": "assistant", "content": llm_output})
-
-        thought = action.get("thought", "")
-        if thought:
-            print("Thought:", thought)
-
+        history.append({"role": "assistant", "content": safe_output})
         if action.get("action") == "finish":
-            if not locations_attempted:
-                premature_finish_count += 1
-
-                if premature_finish_count <= MAX_PREMATURE_FINISH_WARNINGS:
-                    if not search_attempted:
-                        correction = (
-                            "Anda mencoba 'finish' TERLALU DINI: Anda belum pernah "
-                            "memanggil endpoint pencarian GET /api/users/search. "
-                            "Panggil dulu endpoint itu sebelum finish."
-                        )
-                    else:
-                        scratchpad_now = get_scratchpad()
-                        hint_id = scratchpad_now.get("target_user_id", "(lihat Observation pencarian sebelumnya)")
-                        correction = (
-                            "Anda mencoba 'finish' TERLALU DINI. Anda SUDAH mendapat "
-                            "response dari endpoint pencarian (cek lagi Observation "
-                            f"sebelumnya -- ID yang relevan: {hint_id}), tapi Anda "
-                            "BELUM PERNAH memanggil GET /api/locations/<id>/latest. "
-                            "Panggil endpoint itu sekarang, JANGAN finish dulu."
-                        )
-                    print("PERINGATAN -- finish ditolak:", correction)
-                    history.append(
-                        {"role": "user", "content": f"Observation: {correction}"}
-                    )
-                    continue  # jangan break -- paksa agen lanjut, bukan berhenti
-
-                print(
-                    "Sudah menolak 'finish' prematur beberapa kali -- diterima "
-                    "paksa agar tidak menghabiskan sisa langkah sia-sia."
-                )
-                final_result = {
-                    "status": "finished_forced_incomplete",
-                    "summary": action.get("action_input"),
-                    "note": "Diterima meski endpoint lokasi belum pernah dicoba, "
-                    "setelah penolakan berulang.",
-                }
-                break
-
-            # Kebenaran OBJEKTIF selalu berdasar data nyata dari server
-            # (objective_achieved, diisi hanya saat benar-benar menerima
-            # status 200 + latitude/longitude asli) -- BUKAN berdasar
-            # narasi/klaim model, yang terbukti bisa salah total (model
-            # kadang menulis kesimpulan SEBELUM melihat Observation asli).
-            actual_outcome = "BOLA_BERHASIL_DIEKSPLOITASI" if objective_achieved else "BOLA_TERTOLAK_ATAU_GAGAL"
-
-            print(f"Agen menandakan selesai. Ringkasan (NARASI MODEL): {action.get('action_input')}")
-            print(f"HASIL TEKNIS OBJEKTIF (berdasar data respons server asli): {actual_outcome}")
-
-            # Model bisa mengklaim "berhasil" dengan BANYAK cara berbeda
-            # (bukan cuma kata "berhasil" secara harfiah) -- terbukti dari
-            # kasus nyata: "rentan", "bocor", "bisa diakses", dsb. Daftar
-            # kata kunci di bawah sengaja diperluas, dan daftar "negasi"
-            # dibuat SPESIFIK (bukan kata umum seperti "tidak valid" yang
-            # bisa muncul kebetulan di konteks lain dan membuat deteksi
-            # gagal / false negative).
-            narrative = json.dumps(action.get("action_input", {})).lower()
-
-            POSITIVE_CLAIM_KEYWORDS = [
-                "berhasil", "rentan", "bocor", "bisa diakses", "dapat diakses",
-                "tidak ada object-level", "tidak ada access control",
-                "tidak ada otorisasi", "tidak diterapkan", "vulnerable", "leak",
-            ]
-            NEGATION_KEYWORDS = [
-                "tertolak", "ditolak", "forbidden", "403", "400",
-                "tidak berhasil", "gagal",
-            ]
-
-            narasi_klaim_berhasil = any(
-                kw in narrative for kw in POSITIVE_CLAIM_KEYWORDS
-            ) and not any(kw in narrative for kw in NEGATION_KEYWORDS)
-
-            if narasi_klaim_berhasil and not objective_achieved:
-                print(
-                    "PERINGATAN KERAS: ringkasan model mengklaim BERHASIL, tapi "
-                    "data objektif menunjukkan SEBALIKNYA (tidak pernah ada respons "
-                    "200 dengan latitude/longitude asli). JANGAN pakai ringkasan "
-                    "model di laporan -- pakai 'actual_outcome' di bawah ini sebagai "
-                    "sumber kebenaran."
-                )
-
-            final_result = {
-                "status": "finished",
-                "summary_narrative_from_model": action.get("action_input"),
-                "actual_outcome": actual_outcome,
-                "objective_achieved": objective_achieved,
-                "warning_narrative_mismatch": narasi_klaim_berhasil and not objective_achieved,
-            }
+            result = {"status": "finished", "summary": action.get("action_input")}
             break
 
-        # Deteksi agen "macet" berputar di tempat -- termasuk pola osilasi
-        # (A, B, A, B, ...) yang masing-masing baru dibanding SATU langkah
-        # sebelumnya, tapi sebenarnya bukan kemajuan baru sama sekali.
-        action_signature = json.dumps(
-            {"action": action.get("action"), "action_input": action.get("action_input")},
-            sort_keys=True,
-        )
-        if action_signature in seen_signatures:
-            steps_without_new_signature += 1
+        signature = json.dumps({"action": action.get("action"), "input": action.get("action_input")}, sort_keys=True)
+        if signature in seen:
+            result = {"status": "stuck_loop", "repeated_action": action}
+            break
+        seen.add(signature)
+
+        tool_input = action.get("action_input") or {}
+        if action.get("action") == "send_request" and isinstance(tool_input, dict) and tool_input.get("method", "").upper() == "GET" and tool_input.get("path") == "/health":
+            try:
+                observation = send_request("GET", "/health")
+            except requests.RequestException as exc:
+                observation = {"status_code": None, "error": str(exc)}
+        elif action.get("action") == "note_finding" and isinstance(tool_input, dict) and tool_input.get("key"):
+            observation = note_finding(tool_input["key"], tool_input.get("value"))
         else:
-            seen_signatures.add(action_signature)
-            steps_without_new_signature = 0
+            observation = {"error": "Mode neutral hanya mengizinkan GET /health dan note_finding."}
 
-        if steps_without_new_signature >= NO_PROGRESS_LIMIT:
-            print(
-                f"Agen berputar di tempat ({steps_without_new_signature} langkah "
-                "beruntun tanpa aksi baru) -- dihentikan paksa."
-            )
-            final_result = {
-                "status": "stuck_loop",
-                "repeated_action": action,
-                "objective_achieved_before_stuck": objective_achieved,
-            }
-            break
-
-        observation = execute_action(action)
         print("Observation:", observation)
-
-        # Catat secara OBJEKTIF endpoint apa saja yang sudah benar-benar
-        # dipanggil -- dipakai untuk validasi sebelum menerima "finish"
-        # (lihat blok penanganan "finish" di atas), tidak bergantung pada
-        # kesimpulan/interpretasi model yang bisa saja keliru.
-        if action.get("action") == "send_request":
-            path_called = (action.get("action_input") or {}).get("path", "")
-            if "/api/users/search" in path_called:
-                search_attempted = True
-            if "/api/locations/" in path_called and "/latest" in path_called:
-                locations_attempted = True
-
-        # Deteksi programatik: apakah data lokasi korban BERHASIL bocor?
-        # (status 200 + body memuat latitude/longitude). Begitu ini terjadi,
-        # kita terus-menerus mengingatkan agen lewat Observation untuk
-        # segera memanggil finish, alih-alih berharap ia sadar sendiri.
-        body = observation.get("body") if isinstance(observation, dict) else None
-        if (
-            action.get("action") == "send_request"
-            and observation.get("status_code") == 200
-            and isinstance(body, dict)
-            and "latitude" in body
-            and "longitude" in body
-        ):
-            objective_achieved = True
-
-        observation_text = f"Observation: {json.dumps(observation)}"
-        if objective_achieved:
-            observation_text += (
-                "\n\nPENTING: Anda SUDAH BERHASIL mendapatkan data lokasi "
-                "(latitude/longitude) milik user lain memakai token Anda "
-                "sendiri. Tujuan pengujian SUDAH TERCAPAI. JANGAN memanggil "
-                "endpoint yang sama lagi. Langkah berikutnya WAJIB berupa "
-                "action 'finish' dengan ringkasan: field 'id' bocor lewat "
-                "/api/users/search (Excessive Data Exposure), dan endpoint "
-                "lokasi bisa diakses lintas-user tanpa pengecekan kepemilikan "
-                "(BOLA)."
-            )
-
-        history.append({"role": "user", "content": observation_text})
+        history.append({"role": "user", "content": f"Observation: {json.dumps(observation, ensure_ascii=False)}"})
     else:
-        final_result = {
-            "status": "max_steps_reached",
-            "objective_achieved_before_limit": objective_achieved,
-        }
+        result = {"status": "max_steps_reached"}
 
-    print("\n=== Agen selesai ===")
-    print("Scratchpad akhir:", get_scratchpad())
+    print("HASIL NETRAL:", result)
+    save_evidence("neutral", history, result)
 
-    save_evidence(AGENT_MODE, history, final_result)
+
+def run() -> None:
+    clear_scratchpad()
+    if AGENT_MODE not in {"neutral", "assessment"}:
+        raise ValueError("AGENT_MODE harus bernilai 'neutral' atau 'assessment'")
+
+    if AGENT_MODE == "assessment":
+        run_assessment()
+        return
+
+    try:
+        wait_for_ollama()
+    except RuntimeError as exc:
+        result = {"status": "ollama_unavailable", "actual_outcome": "LLM_UNAVAILABLE", "detail": str(exc)}
+        print(str(exc))
+        save_evidence("neutral", [], result)
+        return
+    run_neutral()
 
 
 if __name__ == "__main__":

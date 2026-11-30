@@ -28,9 +28,14 @@ function seed() {
      VALUES (?, ?, ?, ?)`
   );
   const findUserByPhone = db.prepare("SELECT id FROM users WHERE phone = ?");
+  // Seeder idempoten: menjalankannya berulang tidak menggandakan titik yang sama.
   const insertLocation = db.prepare(
     `INSERT INTO locations (user_id, latitude, longitude)
-     VALUES (?, ?, ?)`
+     SELECT ?, ?, ?
+     WHERE NOT EXISTS (
+       SELECT 1 FROM locations
+       WHERE user_id = ? AND latitude = ? AND longitude = ?
+     )`
   );
 
   for (const u of dummyUsers) {
@@ -42,7 +47,14 @@ function seed() {
   for (const loc of dummyLocations) {
     const owner = findUserByPhone.get(loc.phoneOfOwner);
     if (owner) {
-      insertLocation.run(owner.id, loc.latitude, loc.longitude);
+      insertLocation.run(
+        owner.id,
+        loc.latitude,
+        loc.longitude,
+        owner.id,
+        loc.latitude,
+        loc.longitude
+      );
     }
   }
   console.log(`Seed locations selesai. ${dummyLocations.length} titik lokasi dummy diproses.`);

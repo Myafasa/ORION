@@ -1,17 +1,19 @@
 # ORION (Offensive Reasoning & Intelligent Object-abuse Node) — Panduan Instalasi dan Pengujian Keamanan API
 
-ORION adalah proyek lab untuk memahami cara kerja dua kelemahan API: **Excessive Data Exposure** (data yang dikirim API terlalu banyak) dan **Broken Object Level Authorization / BOLA** (pengguna dapat membaca objek milik pengguna lain). Target API memakai data sintetis; attacker-agent menggunakan model AI lokal melalui Ollama untuk menjalankan skenario pengujian.
+ORION adalah proyek lab Topik 2 — Offensive AI untuk menguji **Excessive Data Exposure** dan **Broken Object Level Authorization / BOLA** pada API berisi data sintetis. Ollama mengusulkan action; controller membatasi endpoint, mengikat ID ke respons API yang sebenarnya, dan menetapkan hasil dari status serta body HTTP.
 
-> Jalankan pengujian hanya pada lab ini atau sistem yang memang Anda berwenang menguji. Docker Compose menerbitkan port API `3000` dan Ollama `11434` ke host. Jangan arahkan agent ke layanan pihak ketiga atau jaringan yang tidak Anda kendalikan.
+Lihat [DOKUMENTASI-LAB.md](DOKUMENTASI-LAB.md) untuk topologi dan rekomendasi mitigasi, serta [SKENARIO-PRESENTASI.md](SKENARIO-PRESENTASI.md) untuk demo langkah demi langkah.
+
+> Pengujian hanya untuk lab ini atau sistem yang memang Anda berwenang uji. Host port API dan Ollama dibatasi ke `127.0.0.1`. API dan agent memakai Docker network internal; Ollama punya jaringan egress terpisah untuk menarik model.
 
 ## 1. Gambaran alur
 
 1. User uji masuk melalui `/api/auth/login` dan memperoleh JWT.
-2. Agent mencari user target lewat `/api/users/search?phone=...` dengan JWT user uji.
-3. Dalam mode rentan, hasil pencarian menyertakan ID internal target.
-4. Agent mencoba memakai ID tersebut pada `/api/locations/<id>/latest`, tetap dengan JWT user uji.
-5. Jika API mengirim lokasi target (HTTP 200 dengan `latitude` dan `longitude`), akses lintas-user berhasil. Itu menunjukkan BOLA.
-6. Hasil run disimpan sebagai JSON di folder `evidence/`.
+2. Agent meminta model mengusulkan pencarian target lewat `/api/users/search?phone=...` dengan JWT user uji.
+3. Controller membatasi request pencarian dan menilai field yang benar-benar dikembalikan API.
+4. Jika respons rentan berisi ID, ID itu dipakai untuk mengusulkan dan mengirim request `/api/locations/<id>/latest`.
+5. Jika respons aman tidak berisi ID, controller mencatat EDE tertahan dan menguji BOLA terpisah dengan ID fixture sintetis yang dibatasi ke user `1`–`3` dan berbeda dari akun penguji.
+6. Hasil EDE dan BOLA ditentukan dari respons server lalu disimpan sebagai JSON di folder `evidence/`.
 
 `SECURITY_MODE` mengubah perilaku API tanpa mengubah route:
 
@@ -26,7 +28,7 @@ Mode default adalah `vulnerable`, untuk demonstrasi sebelum mitigasi.
 
 - Windows dengan PowerShell dan Docker Desktop yang sedang berjalan.
 - Docker Compose v2 (`docker compose version`).
-- Ruang disk yang cukup untuk image Docker dan model Ollama. Model `qwen2.5-coder:1.5b` memerlukan ruang dan memori lebih besar dibanding model kecil.
+- Ruang disk yang cukup untuk image Docker dan model Ollama pada `MODEL_NAME`.
 - Koneksi internet saat mengunduh image Docker dan model. Setelah model diunduh, pengujian dapat dilakukan tanpa mengunduh ulang.
 
 Perintah di bawah memakai PowerShell. Jalankan dari folder proyek:
@@ -64,8 +66,9 @@ Periksa `attacker-agent/.env`. Untuk menguji kerentanan, atur:
 ```dotenv
 TARGET_API_BASE_URL=http://target-api:3000
 OLLAMA_BASE_URL=http://ollama:11434
-MODEL_NAME=qwen2.5-coder:1.5b
+MODEL_NAME=qwen2.5-coder:7b
 MAX_STEPS=15
+OLLAMA_STARTUP_TIMEOUT=180
 AGENT_MODE=assessment
 OWN_JWT_TOKEN=
 TARGET_PHONE=081200000002
@@ -95,9 +98,10 @@ Respons yang diharapkan:
 {"status":"ok","service":"target-api"}
 ```
 
-Unduh model yang sesuai dengan `MODEL_NAME` di `attacker-agent/.env`:
+Tunggu endpoint Ollama merespons, lalu unduh model yang sesuai dengan `MODEL_NAME` di `attacker-agent/.env`:
 
 ```powershell
+Invoke-RestMethod http://localhost:11434/api/tags
 docker compose exec ollama ollama pull qwen2.5-coder:7b
 docker compose exec ollama ollama list
 ```
@@ -120,7 +124,7 @@ Data akun lab:
 | User target | `081200000002` | `password123` |
 | User tambahan | `081200000003` | `password123` |
 
-Database disimpan pada Docker volume sehingga tetap ada setelah container dihentikan. Seeder saat ini menambahkan lokasi baru setiap kali dijalankan; jangan jalankan berulang-ulang kecuali memang ingin menambah titik lokasi.
+Database disimpan pada Docker volume sehingga tetap ada setelah container dihentikan. Seeder idempotent untuk user dan titik lokasi dummy, jadi dapat dijalankan ulang tanpa menggandakan data yang sama.
 
 ## 6. Login dan siapkan JWT
 
@@ -149,23 +153,17 @@ Jangan menambahkan kata `Bearer` pada nilai di file `.env`; agent yang akan mena
 Pastikan `AGENT_MODE=assessment`, `OWN_JWT_TOKEN` terisi, dan `TARGET_PHONE=081200000002`. Buat ulang container agar Docker membaca nilai `.env` terbaru, lalu lihat log:
 
 ```powershell
-docker compose up -d --force-recreate attacker-agent
-docker compose logs -f attacker-agent
+docker compose up -d --build --force-recreate attacker-agent
+docker compose logs --since 2m -f attacker-agent
 ```
 
 Agent dapat berhenti sendiri setelah selesai. Hentikan tampilan log dengan `Ctrl+C`; itu hanya menghentikan proses mengikuti log.
 
-Untuk menjalankan ulang assessment setelah container selesai, gunakan:
-
-```powershell
-docker compose run --rm --no-deps attacker-agent
-```
-
-Perintah tersebut membaca konfigurasi `.env` saat ini dan menjalankan satu proses agent. Jika token diperbarui, perintah ini tidak memerlukan pembuatan ulang container service.
+Model hanya mengusulkan satu action per giliran. Action tambahan dalam satu keluaran dibuang, ID target diambil dari respons API, dan ID usulan model dikoreksi sebelum request lokasi dijalankan. Jika model terus memberi action yang tidak sesuai, controller memakai langkah fallback yang dibatasi pada skenario lab dan mencatatnya di evidence.
 
 ## 8. Periksa hasil secara langsung
 
-Hasil agent perlu dibaca bersama respons API. Model dapat menghasilkan ringkasan yang keliru, sehingga respons HTTP dan field pada body adalah bukti utamanya.
+Hasil agent perlu dibaca bersama respons API. Respons HTTP dan field body adalah bukti utama; ringkasan model tidak dipakai sebagai sumber kebenaran.
 
 Contoh pemeriksaan manual di PowerShell. Ganti placeholder dengan token JWT yang masih berlaku:
 
@@ -227,10 +225,13 @@ docker compose up -d --force-recreate target-api
 docker compose logs target-api
 ```
 
-Jalankan lagi pemeriksaan manual atau assessment dengan JWT yang masih berlaku. Hasil yang diharapkan:
+Jalankan lagi assessment dengan JWT yang masih berlaku. Karena pencarian aman tidak mengembalikan `id`, agent menandai EDE tertahan dan menguji BOLA dengan ID fixture lab yang dibatasi ke ID `1`–`3`, berbeda dari akun penguji. Hasil aman yang diharapkan adalah HTTP 403.
+
+Hasil pencarian yang diharapkan:
 
 - pencarian hanya mengembalikan `name` dan `avatar_url`, tanpa `id`;
-- akses lokasi user lain ditolak dengan HTTP 403.
+- agent mencatat `EDE_BLOCKED_BOLA_BLOCKED` ketika request lokasi fixture ditolak dengan HTTP 403;
+- request manual langsung ke lokasi user lain juga ditolak dengan HTTP 403.
 
 Endpoint lokasi milik sendiri tetap seharusnya dapat diakses. Perbandingan vulnerable dan secure menunjukkan pengaruh mitigasi.
 
@@ -247,22 +248,25 @@ Get-ChildItem evidence\run-assessment-*.json |
 Field penting di JSON:
 
 - `transcript`: instruksi, aksi model, dan respons API.
+- `llm_proposals`: action yang diusulkan model dan apakah controller menerimanya atau memakai fallback.
 - `scratchpad`: temuan yang dicatat agent.
-- `final_result.actual_outcome`: hasil teknis berdasarkan respons API.
-- `final_result.objective_achieved`: apakah respons lokasi 200 memuat koordinat.
-- `final_result.warning_narrative_mismatch`: apakah ringkasan model mengklaim berhasil tanpa bukti teknis.
+- `final_result.actual_outcome`: hasil terstruktur seperti `BOLA_SUCCESS`, `BOLA_BLOCKED`, `EDE_BLOCKED_BOLA_BLOCKED`, atau `JWT_EXPIRED`.
+- `final_result.mitigation_recommendations`: saran mitigasi yang terkait dengan temuan.
 
-`BOLA_TERTOLAK_ATAU_GAGAL` **tidak otomatis berarti API aman**. Periksa transkrip: jika responsnya 401, token tidak valid dan pengujian belum sampai ke pemeriksaan otorisasi objek. Jika respons 403 pada mode secure, itu menunjukkan akses lintas-user ditolak. Jika agent menghasilkan beberapa aksi sekaligus atau ID yang tidak muncul pada hasil pencarian, utamakan respons API dan pemeriksaan manual.
+`JWT_EXPIRED` atau `API_REJECTED_JWT` berarti pengujian berhenti di autentikasi, bukan bukti bahwa API aman. `EDE_BLOCKED_BOLA_BLOCKED` berarti pencarian tidak mengekspos ID dan akses lintas-user ke fixture ditolak. `EDE_BLOCKED_BOLA_SUCCESS` berarti EDE tertahan, tetapi uji BOLA terpisah tetap berhasil. `BOLA_BLOCKED` berarti pencarian mengekspos ID, tetapi akses lokasi ditolak; `BOLA_SUCCESS` berarti koordinat target dikembalikan.
 
 ## 11. Masalah umum
 
 | Gejala | Penyebab umum | Langkah pemeriksaan |
 |---|---|---|
-| `AGENT_MODE=assessment membutuhkan variabel berikut terisi` | Salah satu konfigurasi assessment kosong | Periksa nama variabel yang disebut pada error di `attacker-agent/.env` |
-| HTTP 401 `Token tidak valid` | JWT kedaluwarsa atau dibuat dengan secret berbeda | Login lagi; pastikan `JWT_SECRET` API tidak berubah sejak token diterbitkan |
+| `ASSESSMENT_CONFIG_INCOMPLETE` | Token atau nomor target belum diisi | Isi `OWN_JWT_TOKEN` dan `TARGET_PHONE` di `attacker-agent/.env` |
+| `JWT_EXPIRED` | Token melewati masa berlaku dua jam | Login lagi dan perbarui `OWN_JWT_TOKEN` |
+| `API_REJECTED_JWT` | Signature token tidak cocok, mungkin `JWT_SECRET` API berubah | Login ulang setelah memastikan API memakai secret yang sama |
 | HTTP 404 `User tidak ditemukan` | Database belum di-seed atau nomor target keliru | Jalankan seeder satu kali dan gunakan `081200000002` |
-| Tidak dapat terhubung ke Ollama | Service belum siap atau model belum diunduh | Periksa `docker compose ps`, `docker compose logs ollama`, dan `ollama list` |
-| Output model berbeda dari respons API | Model lokal salah membaca hasil atau mengarang langkah | Gunakan status HTTP/body sebagai bukti; periksa file evidence |
+| `LLM_UNAVAILABLE` atau model belum tersedia | Ollama belum siap atau `MODEL_NAME` belum diunduh | Periksa `/api/tags`, `docker compose logs ollama`, dan `docker compose exec ollama ollama list` |
+| `BOLA_BLOCKED` atau `EDE_BLOCKED_BOLA_BLOCKED` | API menjawab 403 untuk request lokasi user lain | Ini hasil mitigasi yang diharapkan pada mode secure |
+| `EDE_BLOCKED_BOLA_SUCCESS` | Pencarian aman tidak mengirim ID, tetapi request lokasi fixture berhasil | Pemeriksaan object-level authorization masih bermasalah |
+| `EDE_BLOCKED_BOLA_FIXTURE_NOT_FOUND` | ID fixture tidak punya lokasi/akun yang sesuai di database | Jalankan seeder lab dan periksa token akun penguji |
 | Perubahan `.env` tidak terlihat di container yang sudah berjalan | Environment Compose dimuat ketika container dibuat | Gunakan `docker compose up -d --force-recreate <service>` |
 
 ## 12. Menghentikan lab

@@ -1,7 +1,7 @@
 {
   "name": "target-api",
   "version": "0.1.0",
-  "description": "Target API (sandbox) untuk Final Project Keamanan Informasi - belum berisi implementasi endpoint",
+  "description": "Synthetic target API lab for the Information Security Offensive AI final project",
   "main": "src/app.js",
   "scripts": {
     "start": "node src/app.js",

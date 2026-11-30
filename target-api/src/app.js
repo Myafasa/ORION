@@ -9,6 +9,11 @@ const locationsRouter = require("./routes/locations");
 const app = express();
 app.use(express.json());
 
+const SECURITY_MODE = process.env.SECURITY_MODE || "vulnerable";
+if (!["vulnerable", "secure"].includes(SECURITY_MODE)) {
+  throw new Error("SECURITY_MODE harus bernilai 'vulnerable' atau 'secure'");
+}
+
 // Inisialisasi koneksi & schema database saat server start
 initDb();
 
@@ -22,7 +27,6 @@ app.use("/api/users", usersRouter);
 app.use("/api/locations", locationsRouter);
 
 const PORT = process.env.PORT || 3000;
-const SECURITY_MODE = process.env.SECURITY_MODE || "vulnerable";
 app.listen(PORT, () => {
   console.log(`target-api berjalan di port ${PORT} | SECURITY_MODE=${SECURITY_MODE}`);
 });

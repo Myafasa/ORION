@@ -15,6 +15,7 @@ function initDb() {
 
   db = new Database(DB_PATH);
   db.pragma("journal_mode = WAL");
+  db.pragma("foreign_keys = ON");
 
   // Schema dasar. Field-field di sini disengaja mencakup data internal
   // (mis. last_location_id) yang NANTI akan menjadi relevan untuk

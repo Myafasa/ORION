@@ -30,6 +30,9 @@ def send_request(method: str, path: str, headers: dict = None, json_body: dict =
     -------
     dict berisi status_code dan body (sudah di-parse jika JSON).
     """
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or "://" in path or "\\" in path:
+        return {"error": "Path harus berupa path relatif pada target API"}
+
     url = f"{TARGET_API_BASE_URL}{path}"
     resp = requests.request(
         method=method.upper(),
@@ -52,6 +55,11 @@ def send_request(method: str, path: str, headers: dict = None, json_body: dict =
 # penting antar langkah, mis. user_id yang ditemukan di satu endpoint
 # untuk dipakai di endpoint lain pada langkah berikutnya.
 _scratchpad = {}
+
+
+def clear_scratchpad():
+    """Menghapus catatan run sebelumnya sebelum memulai run baru."""
+    _scratchpad.clear()
 
 
 def note_finding(key: str, value):
