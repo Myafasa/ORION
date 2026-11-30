@@ -6,7 +6,8 @@ Dokumen ini menjelaskan lingkungan pengujian, target, skenario serangan, bukti y
 
 - Pengujian hanya ditujukan ke API milik lab ini.
 - Nama, nomor telepon, password, dan koordinat di database adalah data sintetis.
-- API dan attacker-agent berjalan pada jaringan Docker internal. Port host hanya dipublikasikan ke `127.0.0.1`.
+- API dan attacker-agent berjalan pada jaringan Docker internal; API tidak dipublikasikan ke host. Pemeriksaan manual API dilakukan dengan `docker compose exec`, sedangkan agent memakai nama service `target-api`.
+- Hanya Ollama yang dipublikasikan ke host, pada `127.0.0.1:11434`.
 - Ollama memiliki jaringan terpisah yang dapat mengakses internet untuk mengunduh model. API dan attacker-agent tidak berada pada jaringan egress tersebut.
 - Jangan gunakan token, data pribadi, atau teknik ini terhadap sistem yang tidak mendapat izin.
 
@@ -27,16 +28,15 @@ flowchart LR
         API --> DB
         Agent --> Evidence
     end
-    Host -->|"127.0.0.1:3000"| API
     Host -->|"127.0.0.1:11434"| Ollama
     Ollama -->|"model pull melalui model-download network"| Internet
 ```
 
-`docker-compose.yml` adalah definisi topologi yang dapat dijalankan. `lab-network` memakai `internal: true`; jaringan `model-download` hanya ditempelkan ke service Ollama. SQLite disimpan pada volume Docker agar data bertahan saat container berhenti. Folder `evidence/` dipasang dari host agar log dapat diperiksa setelah agent selesai.
+`docker-compose.yml` adalah definisi topologi yang dapat dijalankan. `lab-network` memakai `internal: true`; jaringan `model-download` hanya ditempelkan ke service Ollama. API tidak dapat diakses melalui `http://localhost:3000`; gunakan `docker compose exec` untuk pemeriksaan manual dari host. SQLite disimpan pada volume Docker agar data bertahan saat container berhenti. Folder `evidence/` dipasang dari host agar log dapat diperiksa setelah agent selesai.
 
 | Komponen | Fungsi | Akses |
 |---|---|---|
-| `target-api` | API Express untuk autentikasi, pencarian user, dan lokasi | Host lokal di `127.0.0.1:3000`; jaringan lab dari agent |
+| `target-api` | API Express untuk autentikasi, pencarian user, dan lokasi | Jaringan lab dari agent; pemeriksaan manual melalui `docker compose exec`, tanpa port host |
 | `attacker-agent` | Meminta model memilih langkah, memvalidasi usulan, mengirim request yang diizinkan, dan merekam hasil | Jaringan lab; tidak memiliki jaringan egress |
 | `ollama` | Menyediakan model lokal untuk usulan action | Host lokal di `127.0.0.1:11434`; jaringan lab; jaringan egress terpisah untuk model pull |
 | SQLite | Menyimpan akun dan lokasi dummy | Volume `target-db-data`, hanya dipakai API |

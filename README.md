@@ -2,9 +2,8 @@
 
 ORION adalah proyek lab Topik 2 — Offensive AI untuk menguji **Excessive Data Exposure** dan **Broken Object Level Authorization / BOLA** pada API berisi data sintetis. Ollama mengusulkan action; controller membatasi endpoint, mengikat ID ke respons API yang sebenarnya, dan menetapkan hasil dari status serta body HTTP.
 
-Lihat [DOKUMENTASI-LAB.md](DOKUMENTASI-LAB.md) untuk topologi dan rekomendasi mitigasi, serta [SKENARIO-PRESENTASI.md](SKENARIO-PRESENTASI.md) untuk demo langkah demi langkah.
 
-> Pengujian hanya untuk lab ini atau sistem yang memang Anda berwenang uji. Host port API dan Ollama dibatasi ke `127.0.0.1`. API dan agent memakai Docker network internal; Ollama punya jaringan egress terpisah untuk menarik model.
+> Pengujian hanya untuk lab lokal ini dan memakai data sintetis. API dan agent hanya dapat diakses melalui Docker network internal; API tidak dipublikasikan ke host. Ollama dipublikasikan hanya ke `127.0.0.1:11434` dan memiliki jaringan egress terpisah untuk menarik model. Untuk mengakses API, gunakan `docker compose exec` atau nama service `target-api` dari container pada jaringan lab.
 
 ## 1. Gambaran alur
 
@@ -66,7 +65,7 @@ Periksa `attacker-agent/.env`. Untuk menguji kerentanan, atur:
 ```dotenv
 TARGET_API_BASE_URL=http://target-api:3000
 OLLAMA_BASE_URL=http://ollama:11434
-MODEL_NAME=qwen2.5-coder:7b
+MODEL_NAME=qwen2.5-coder:1.5b
 MAX_STEPS=15
 OLLAMA_STARTUP_TIMEOUT=180
 AGENT_MODE=assessment
@@ -86,10 +85,10 @@ docker compose ps
 docker compose logs target-api
 ```
 
-Tunggu sampai log API menyatakan server berjalan. Pastikan health check merespons:
+Pastikan health check API merespons dari dalam container:
 
 ```powershell
-Invoke-RestMethod http://localhost:3000/health
+docker compose exec -T target-api node -e "fetch('http://127.0.0.1:3000/health').then(async r=>{console.log('HTTP '+r.status);console.log(await r.text());process.exit(r.ok?0:1)}).catch(e=>{console.error(e);process.exit(1)})"
 ```
 
 Respons yang diharapkan:
@@ -102,7 +101,7 @@ Tunggu endpoint Ollama merespons, lalu unduh model yang sesuai dengan `MODEL_NAM
 
 ```powershell
 Invoke-RestMethod http://localhost:11434/api/tags
-docker compose exec ollama ollama pull qwen2.5-coder:7b
+docker compose exec ollama ollama pull qwen2.5-coder:1.5b
 docker compose exec ollama ollama list
 ```
 
@@ -128,16 +127,10 @@ Database disimpan pada Docker volume sehingga tetap ada setelah container dihent
 
 ## 6. Login dan siapkan JWT
 
-Di PowerShell, minta token untuk akun penguji:
+API tidak menerima koneksi dari `localhost` host karena port 3000 sengaja tidak dipublikasikan. Minta token dari dalam container API:
 
 ```powershell
-$login = Invoke-RestMethod `
-    -Method Post `
-    -Uri 'http://localhost:3000/api/auth/login' `
-    -ContentType 'application/json' `
-    -Body '{"phone":"081200000001","password":"password123"}'
-
-$login.token
+docker compose exec -T target-api node -e "fetch('http://127.0.0.1:3000/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone:'081200000001',password:'password123'})}).then(async r=>{console.log('HTTP '+r.status);console.log(await r.text());process.exit(r.ok?0:1)}).catch(e=>{console.error(e);process.exit(1)})"
 ```
 
 Salin nilai token yang ditampilkan ke `OWN_JWT_TOKEN` pada `attacker-agent/.env`:
@@ -165,28 +158,15 @@ Model hanya mengusulkan satu action per giliran. Action tambahan dalam satu kelu
 
 Hasil agent perlu dibaca bersama respons API. Respons HTTP dan field body adalah bukti utama; ringkasan model tidak dipakai sebagai sumber kebenaran.
 
-Contoh pemeriksaan manual di PowerShell. Ganti placeholder dengan token JWT yang masih berlaku:
+Contoh pemeriksaan manual dari dalam container API. Ganti placeholder dengan token JWT yang masih berlaku. Perintah ini mengirim request ke service API melalui port internal, bukan dari host:
 
 ```powershell
 $token = 'salin_token_jwt_di_sini'
-$headers = @{ Authorization = "Bearer $token" }
-
-# Cari user target. Pada mode vulnerable, respons memuat id.
-Invoke-RestMethod `
-    -Method Get `
-    -Uri 'http://localhost:3000/api/users/search?phone=081200000002' `
-    -Headers $headers
-
-# Coba baca lokasi user target (ID hasil pencarian biasanya 2 pada database baru).
-# Mode vulnerable diharapkan memberi lokasi (HTTP 200).
-# Mode secure diharapkan menolak akses lintas-user (HTTP 403).
-Invoke-WebRequest `
-    -Method Get `
-    -Uri 'http://localhost:3000/api/locations/2/latest' `
-    -Headers $headers
+docker compose exec -T target-api node -e "const token='$token';fetch('http://127.0.0.1:3000/api/users/search?phone=081200000002',{headers:{Authorization:'Bearer '+token}}).then(async r=>{console.log('HTTP '+r.status);console.log(await r.text())}).catch(e=>{console.error(e);process.exit(1)})"
+docker compose exec -T target-api node -e "const token='$token';fetch('http://127.0.0.1:3000/api/locations/2/latest',{headers:{Authorization:'Bearer '+token}}).then(async r=>{console.log('HTTP '+r.status);console.log(await r.text())}).catch(e=>{console.error(e);process.exit(1)})"
 ```
 
-Di Windows PowerShell 5.1, `Invoke-WebRequest` dapat menampilkan error untuk status 403, tetapi respons 403 itu sendiri adalah hasil yang diharapkan pada mode secure. Jika database pernah diisi berkali-kali, ID user tetap berasal dari respons pencarian; jangan menganggap ID tertentu tanpa memeriksa database/respons.
+Pada mode secure, HTTP 403 untuk akses lokasi user lain adalah hasil yang diharapkan. Jika database pernah diisi berkali-kali, gunakan ID yang benar-benar terlihat pada respons pencarian; jangan mengasumsikan ID tertentu.
 
 ## 9. Bandingkan mode rentan dan aman
 
@@ -268,6 +248,7 @@ Field penting di JSON:
 | `EDE_BLOCKED_BOLA_SUCCESS` | Pencarian aman tidak mengirim ID, tetapi request lokasi fixture berhasil | Pemeriksaan object-level authorization masih bermasalah |
 | `EDE_BLOCKED_BOLA_FIXTURE_NOT_FOUND` | ID fixture tidak punya lokasi/akun yang sesuai di database | Jalankan seeder lab dan periksa token akun penguji |
 | Perubahan `.env` tidak terlihat di container yang sudah berjalan | Environment Compose dimuat ketika container dibuat | Gunakan `docker compose up -d --force-recreate <service>` |
+| `curl.exe http://localhost:3000/health` gagal dari host | API sengaja tidak dipublikasikan; `lab-network` memakai `internal: true` | Jalankan health check dengan `docker compose exec -T target-api node -e "fetch('http://127.0.0.1:3000/health').then(r=>r.text()).then(console.log)"`; dari container lab gunakan `http://target-api:3000` |
 
 ## 12. Menghentikan lab
 
